@@ -147,15 +147,6 @@ async fn build_app_with_static_dir(static_dir: PathBuf) -> Router {
     )
 }
 
-async fn build_app_with_backend(socket: PathBuf) -> Router {
-    build_app_with(
-        MediaMode::Proxy,
-        vec![],
-        socket,
-        PathBuf::from("/path/that/does/not/exist"),
-    )
-}
-
 async fn build_app() -> Router {
     build_app_with_static_dir(PathBuf::from("/path/that/does/not/exist")).await
 }
@@ -390,13 +381,18 @@ async fn connection_cannot_nominate_the_gated_accept() {
 /// even when the caller asked for HTML.
 #[tokio::test]
 async fn html_upstream_responses_are_not_relayed() {
-    let app = build_app_with_backend(spawn_html_backend().await).await;
+    let app = build_app_with(
+        MediaMode::Proxy,
+        allowed_set(),
+        spawn_html_backend().await,
+        PathBuf::from(NO_SUCH_DIR),
+    );
 
     for path in [
         "/notes/abc",
         "/emojis/abc",
         "/files/abc",
-        "/proxy/https%3A%2F%2Fexample.test%2Fimage.png",
+        "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
         "/identicon/abc",
     ] {
         let resp = get(&app, path, &[("accept", "text/html")]).await;
@@ -479,13 +475,18 @@ async fn non_navigation_requests_to_ap_routes_are_still_forwarded() {
 
 #[tokio::test]
 async fn media_and_home_are_not_redirected_on_a_page_load() {
-    let app = build_app().await;
+    let app = build_app_with(
+        MediaMode::Proxy,
+        allowed_set(),
+        spawn_mock_backend().await,
+        PathBuf::from(NO_SUCH_DIR),
+    );
 
     // Opening an image in its own tab is a page load; media is left alone.
     for path in [
         "/files/abc123",
         "/files/app-default.jpg",
-        "/proxy/image.webp?url=https://example.com/a.png",
+        "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
         "/identicon/alice@example.com",
         "/",
         "/assets/misskey.svg",
@@ -512,10 +513,10 @@ async fn acct_capture_preserves_full_segment() {
 }
 
 #[tokio::test]
-async fn media_paths_are_forwarded_for_external_callers() {
+async fn files_paths_are_forwarded_for_external_callers() {
     let app = build_app().await;
 
-    for path in ["/files/abc123", "/files/app-default.jpg", "/proxy/somekey"] {
+    for path in ["/files/abc123", "/files/app-default.jpg"] {
         let resp = get(&app, path, &[]).await;
         assert_eq!(
             resp.status(),
@@ -1060,11 +1061,13 @@ async fn an_internal_redirect_is_only_sent_for_a_clean_target() {
     }
 }
 
-/// R12: the default mode still relays media verbatim,
-/// whatever it looks like, and an allowlist has no effect there. The one
-/// difference is a malformed target with an internal Referer.
+/// R12: the default mode still relays `/files/*` verbatim, whatever it looks
+/// like, and an internal `Referer` still wins (unless the target is
+/// malformed). `/proxy/*?url=` is no longer an unvalidated relay: it is
+/// forwarded only when the URL passes the allowlist and URL-schema rules, and
+/// refused locally otherwise.
 #[tokio::test]
-async fn proxy_mode_still_relays_media_verbatim() {
+async fn proxy_mode_relays_files_verbatim_and_only_allowed_proxy_urls() {
     let app = build_app_with(
         MediaMode::Proxy,
         allowed_set(),
@@ -1072,14 +1075,22 @@ async fn proxy_mode_still_relays_media_verbatim() {
         PathBuf::from(NO_SUCH_DIR),
     );
 
+    for target in ["/files/../x", "/files/%2e%2e/x", "/files//x", "/files/a\\b"] {
+        for headers in [&[][..], &[EXTERNAL_REFERER][..]] {
+            let resp = get(&app, target, headers).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{target} {headers:?}");
+            assert_eq!(
+                mock_path(&resp),
+                target,
+                "{target} must reach Misskey as is"
+            );
+        }
+    }
+
     for target in [
-        "/files/../x",
-        "/files/%2e%2e/x",
-        "/files//x",
-        "/files/a\\b",
         "/proxy/i.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
-        "/proxy/i.webp?url=https%3A%2F%2Fevil.example%2Fa.png",
-        "/proxy/s3.example.com/bucket/a.png",
+        "/proxy/avatar.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png&avatar=1",
+        "/proxy/avatar.webp?url=https%3A%2F%2Fr2.example.net%2Fa.png&static=1",
     ] {
         for headers in [&[][..], &[EXTERNAL_REFERER][..]] {
             let resp = get(&app, target, headers).await;
@@ -1088,6 +1099,31 @@ async fn proxy_mode_still_relays_media_verbatim() {
                 mock_path(&resp),
                 target,
                 "{target} must reach Misskey as is"
+            );
+        }
+    }
+
+    for target in [
+        "/proxy/i.webp?url=https%3A%2F%2Fevil.example%2Fa.png",
+        "/proxy/i.webp?url=http%3A%2F%2F127.0.0.1%3A8080%2F",
+        "/proxy/i.webp?url=https%3A%2F%2F127.0.0.1%2F",
+        "/proxy/i.webp?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        "/proxy/i.webp?url=https%3A%2F%2F%5B%3A%3A1%5D%2F",
+        "/proxy/i.webp?url=https%3A%2F%2Flocalhost%2F",
+        "/proxy/i.webp?url=http%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
+        "/proxy/i.webp?url=https%3A%2F%2Fs3.example.com%3A22%2Fbucket%2Fa.png",
+        "/proxy/s3.example.com/bucket/a.png",
+        "/proxy/i.webp",
+    ] {
+        for headers in [&[][..], &[EXTERNAL_REFERER][..]] {
+            let resp = get(&app, target, headers).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{target} {headers:?}");
+            assert_eq!(location(&resp), None, "{target}");
+            assert!(!resp.headers().contains_key("x-mock-path"), "{target}");
+            assert_eq!(
+                cache_control(&resp).as_deref(),
+                Some("no-store"),
+                "{target}"
             );
         }
     }
@@ -1102,6 +1138,77 @@ async fn proxy_mode_still_relays_media_verbatim() {
         location(&resp),
         Some(format!("{INTERNAL_BASE_URL}/files/abc"))
     );
+}
+
+/// The default `proxy` mode without `MEDIA_ALLOWED_PREFIXES` must not relay
+/// `/proxy/*` at all: the request never reaches Misskey. Internal callers
+/// still get their redirect to the internal host.
+#[tokio::test]
+async fn proxy_mode_without_an_allowlist_refuses_proxy_requests() {
+    let app = build_app_with(
+        MediaMode::Proxy,
+        vec![],
+        spawn_mock_backend().await,
+        PathBuf::from(NO_SUCH_DIR),
+    );
+
+    for target in [
+        "/proxy/i.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
+        "/proxy/i.webp?url=https%3A%2F%2Fexample.com%2Fa.png",
+        "/proxy/i.webp?url=http%3A%2F%2F127.0.0.1%2F",
+        "/proxy/i.webp?url=https%3A%2F%2F127.0.0.1%2F",
+        "/proxy/i.webp?url=https%3A%2F%2F169.254.169.254%2F",
+        "/proxy/somekey",
+    ] {
+        let resp = get(&app, target, &[]).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{target}");
+        assert_eq!(location(&resp), None, "{target}");
+        assert!(!resp.headers().contains_key("x-mock-path"), "{target}");
+        assert_eq!(
+            cache_control(&resp).as_deref(),
+            Some("no-store"),
+            "{target}"
+        );
+    }
+
+    let target = "/proxy/i.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png";
+    let resp = get(&app, target, &[INTERNAL_REFERER]).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        location(&resp),
+        Some(format!("{INTERNAL_BASE_URL}{target}"))
+    );
+}
+
+/// Every corpus row refused by the URL rules is refused in `proxy` mode too,
+/// as a local 404 with no `Location` and never forwarded to Misskey.
+#[tokio::test]
+async fn proxy_mode_refuses_every_corpus_row_the_rules_refuse() {
+    let app = build_app_with(
+        MediaMode::Proxy,
+        allowed_set(),
+        spawn_mock_backend().await,
+        PathBuf::from(NO_SUCH_DIR),
+    );
+    let mut refused = 0;
+
+    for (target, expected) in corpus_targets() {
+        if expected.starts_with("ok:") {
+            continue;
+        }
+        for headers in [&[][..], &[EXTERNAL_REFERER][..]] {
+            let resp = get(&app, &target, headers).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "{target} ({expected}) {headers:?}"
+            );
+            assert_eq!(location(&resp), None, "{target}");
+            assert!(!resp.headers().contains_key("x-mock-path"), "{target}");
+        }
+        refused += 1;
+    }
+    assert!(refused >= 100, "the corpus lost rows: {refused} refused");
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,13 +1279,37 @@ async fn what_the_media_layer_answers_itself_is_not_cacheable() {
             );
         }
     }
+
+    // A refused `/proxy/*` in `proxy` mode is answered by this layer too.
+    let app = build_app_with(
+        MediaMode::Proxy,
+        vec![],
+        dead_socket(),
+        PathBuf::from(NO_SUCH_DIR),
+    );
+    for target in [allowed_url, refused_url, "/proxy/i.webp"] {
+        for method in ["GET", "HEAD"] {
+            let resp = call(&app, method, target, &[]).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {target}");
+            assert_eq!(
+                cache_control(&resp).as_deref(),
+                Some("no-store"),
+                "{method} {target}"
+            );
+        }
+    }
 }
 
 /// Nothing else gets the header: a response forwarded from Misskey, a 404 from
 /// the fallback, a 405, and a non-media route are exactly as they were.
 #[tokio::test]
 async fn responses_the_media_layer_does_not_produce_are_left_alone() {
-    let app = build_app().await;
+    let app = build_app_with(
+        MediaMode::Proxy,
+        allowed_set(),
+        spawn_mock_backend().await,
+        PathBuf::from(NO_SUCH_DIR),
+    );
     for (method, target) in [
         ("GET", "/files/abc"),
         (

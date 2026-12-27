@@ -9,7 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::config::{Config, MediaMode};
-use crate::media_target::{internal_location, original_location};
+use crate::media_target::{AllowedPrefix, Reject, internal_location, original_location};
 use crate::reject;
 
 /// Decides what happens to a request for `/files/*` or `/proxy/*`.
@@ -29,9 +29,13 @@ use crate::reject;
 ///
 /// **Everyone else**, by `MEDIA_MODE`:
 ///
-/// - `proxy` (the default): pass the request on to `forward`, which relays it
-///   to Misskey unchanged. Nothing about this path is validated, because
-///   federation peers rely on it being a transparent relay.
+/// - `proxy` (the default): `/files/*` is passed on to `forward`, which
+///   relays it to Misskey unchanged. `/proxy/*?url=` is validated against
+///   `MEDIA_ALLOWED_PREFIXES` ([`original_location`]) first: when the URL is
+///   allowed (a plain `https://host[:port]/path` under an allowed prefix, no
+///   IP literal, no userinfo or parser-differential shapes) the request is
+///   forwarded to Misskey; otherwise it is refused with a 404 before Misskey
+///   sees it. An empty allowlist refuses every external `/proxy/*` request.
 /// - `redirect`: the request never reaches Misskey. `/proxy/*?url=` is
 ///   answered with a 302 to the original URL if it falls under
 ///   `MEDIA_ALLOWED_PREFIXES` ([`original_location`]) and 404 otherwise, and
@@ -66,7 +70,15 @@ pub async fn redirect_media(
     }
 
     match config.media_mode {
-        MediaMode::Proxy => next.run(req).await,
+        MediaMode::Proxy => {
+            if req.uri().path().starts_with("/proxy/")
+                && let Err(rule) =
+                    proxy_target_allowed(&config.media_allowed_prefixes, path_and_query(&req))
+            {
+                return refuse(req, "media proxy url", rule).await;
+            }
+            next.run(req).await
+        }
         MediaMode::Redirect if req.uri().path().starts_with("/files/") => {
             tracing::debug!("/files/ request without an internal Referer refused in redirect mode");
             not_found(req).await
@@ -78,6 +90,15 @@ pub async fn redirect_media(
             }
         }
     }
+}
+
+/// Whether a `/proxy/*?url=` request may be handed to Misskey in `proxy`
+/// mode. The URL rules are the same ones `redirect` mode applies before
+/// putting the URL in a `Location`; only the outcome differs (forward instead
+/// of redirect). This is what keeps the default mode from being an
+/// unvalidated relay that depends on Misskey's SSRF guard.
+fn proxy_target_allowed(allowed: &[AllowedPrefix], path_and_query: &str) -> Result<(), Reject> {
+    original_location(allowed, path_and_query).map(|_| ())
 }
 
 /// The request-target's path and query, borrowed: `proxy` mode passes almost
@@ -157,6 +178,7 @@ async fn redirect_to(req: Request, location: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_target::parse_allowed_prefixes;
 
     #[test]
     fn an_empty_suffix_matches_no_host() {
@@ -209,6 +231,82 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(host_is_internal(host, suffix), expected, "{host:?}");
+        }
+    }
+
+    // -- proxy-mode `/proxy/*?url=` opt-in (allowlist) ----------------------
+
+    fn allowed() -> Vec<AllowedPrefix> {
+        let raw = "https://s3.example.com/bucket/,https://r2.example.net/";
+        parse_allowed_prefixes(Some(raw)).unwrap()
+    }
+
+    #[test]
+    fn an_empty_allowlist_refuses_every_proxy_url_in_proxy_mode() {
+        for target in [
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
+            "/proxy/image.webp?url=https%3A%2F%2Fexample.com%2Fa.png",
+            "/proxy/somekey",
+        ] {
+            assert!(proxy_target_allowed(&[], target).is_err(), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_mode_only_allows_urls_under_the_allowlist() {
+        let allowed = allowed();
+        for target in [
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
+            "/proxy/avatar.webp?url=https%3A%2F%2Fr2.example.net%2Fa.png&avatar=1",
+        ] {
+            assert_eq!(proxy_target_allowed(&allowed, target), Ok(()), "{target:?}");
+        }
+        for target in [
+            // Other host / other port / path outside the prefix.
+            "/proxy/image.webp?url=https%3A%2F%2Fevil.example%2Fa.png",
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%3A8443%2Fbucket%2Fa.png",
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%2Fother%2Fa.png",
+            // Misskey's legacy path form carries no `url` parameter.
+            "/proxy/s3.example.com/bucket/a.png",
+        ] {
+            assert!(
+                proxy_target_allowed(&allowed, target).is_err(),
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_mode_refuses_private_literals_and_other_unsafe_urls() {
+        let allowed = allowed();
+        for target in [
+            // Literal loopback, link-local, private and metadata addresses.
+            "/proxy/image.webp?url=http%3A%2F%2F127.0.0.1%3A8080%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F127.0.0.1%2F",
+            "/proxy/image.webp?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F10.0.0.1%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F100.64.0.1%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F%5B%3A%3A1%5D%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F%5Bfe80%3A%3A1%5D%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F%5B%3A%3Affff%3A127.0.0.1%5D%2F",
+            // Numeric spellings that parsers turn into loopback IPv4.
+            "/proxy/image.webp?url=https%3A%2F%2F2130706433%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F0x7f.1%2F",
+            "/proxy/image.webp?url=https%3A%2F%2F0177.0.0.1%2F",
+            // Non-https, localhost, userinfo and a dangerous port.
+            "/proxy/image.webp?url=http%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
+            "/proxy/image.webp?url=https%3A%2F%2Flocalhost%2F",
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%40evil.example%2Fbucket%2Fa.png",
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%3A22%2Fbucket%2Fa.png",
+            // Duplicate or wrongly named `url` parameters.
+            "/proxy/image.webp?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png&url=https%3A%2F%2Fevil.example%2Fa.png",
+            "/proxy/image.webp?URL=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
+            "/proxy/image.webp",
+        ] {
+            assert!(
+                proxy_target_allowed(&allowed, target).is_err(),
+                "{target:?}"
+            );
         }
     }
 }

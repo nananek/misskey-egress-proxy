@@ -27,7 +27,10 @@ pub enum ListenTarget {
 /// How `/files/*` and `/proxy/*` are answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaMode {
-    /// Relay the request to Misskey over the UDS.
+    /// Relay `/files/*` to Misskey over the UDS. A `/proxy/*?url=` request is
+    /// validated against `MEDIA_ALLOWED_PREFIXES` first and only forwarded
+    /// when its `url` is allowed; without an allowlist every external
+    /// `/proxy/*` request is refused.
     #[default]
     Proxy,
     /// Never hand a media request to Misskey: answer with a redirect (or a
@@ -68,7 +71,9 @@ pub struct Config {
     /// default) or answered locally (`redirect`).
     pub media_mode: MediaMode,
     /// `MEDIA_ALLOWED_PREFIXES`: the URL prefixes a `/proxy/*?url=` request
-    /// may be redirected to in `redirect` mode. Always empty in `proxy` mode.
+    /// may be forwarded to in `proxy` mode or redirected to in `redirect`
+    /// mode. Empty means every `/proxy/*` request without an internal
+    /// `Referer` is refused.
     pub media_allowed_prefixes: Vec<AllowedPrefix>,
 }
 
@@ -93,21 +98,17 @@ impl Config {
             .trim_end_matches('/')
             .to_string();
 
-        // `INTERNAL_BASE_URL` is where an internal-`Referer` request is sent,
-        // so in `redirect` mode a typo there would turn every such redirect
-        // into a 404 at request time; refuse to start instead.
-        let media_allowed_prefixes = match media_mode {
-            MediaMode::Redirect => {
-                validate_internal_base_url(&internal_base_url)?;
-                parse_allowed_prefixes(optional_env("MEDIA_ALLOWED_PREFIXES")?.as_deref())?
-            }
-            MediaMode::Proxy => {
-                if optional_env("MEDIA_ALLOWED_PREFIXES")?.is_some_and(|v| !v.trim().is_empty()) {
-                    tracing::warn!("MEDIA_ALLOWED_PREFIXES is ignored unless MEDIA_MODE=redirect");
-                }
-                Vec::new()
-            }
-        };
+        // In both modes `MEDIA_ALLOWED_PREFIXES` is the opt-in list for
+        // `/proxy/*?url=`: an invalid entry would otherwise silently disable
+        // the only thing that lets a legitimate remote URL through, so refuse
+        // to start instead. `INTERNAL_BASE_URL` is where an internal-`Referer`
+        // request is sent, so in `redirect` mode a typo there would turn every
+        // such redirect into a 404 at request time; refuse to start there too.
+        if media_mode == MediaMode::Redirect {
+            validate_internal_base_url(&internal_base_url)?;
+        }
+        let media_allowed_prefixes =
+            parse_allowed_prefixes(optional_env("MEDIA_ALLOWED_PREFIXES")?.as_deref())?;
 
         Ok(Self {
             listen,

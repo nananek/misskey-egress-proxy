@@ -39,7 +39,7 @@
 | `/follows/:followRequestId` | GET | 同上:883 | |
 | `/files/app-default.jpg` | GET | `FileServerService.ts:86` | 内部 Referer は内部へ 302。`MEDIA_MODE=redirect` では上流へ転送しない（下記） |
 | `/files/:key`, `/files/:key/*` | GET | 同上:93,97 | drive file 本体配信。内部 Referer は内部へ 302。`MEDIA_MODE=redirect` では上流へ転送しない（下記） |
-| `/proxy/:url*` | GET | 同上:106 | media-proxy。内部リダイレクト特例あり。`MEDIA_MODE=redirect` では上流へ転送せず、許可した元 URL へ 302（下記） |
+| `/proxy/:url*` | GET | 同上:106 | media-proxy。内部リダイレクト特例あり。`MEDIA_MODE=proxy` では `MEDIA_ALLOWED_PREFIXES` と URL 規則を通った `url` だけを上流へ転送し、それ以外は手元で 404。`MEDIA_MODE=redirect` では上流へ転送せず、許可した元 URL へ 302（下記） |
 | `/identicon/:x` | GET | `ServerService.ts:242`（inline route） | **要含める**。下記参照 |
 
 ## `/assets/icon.webp` を置く理由
@@ -231,8 +231,8 @@ find-my-way はルーティング前に `safeDecodeURI` + `decodeURI` で
 
 | モード | 内部 Referer あり | それ以外の `/files/*` | それ以外の `/proxy/*` |
 |---|---|---|---|
-| `proxy`（既定） | `INTERNAL_BASE_URL` + 自身の path?query へ 302（検証あり。不正なら 404） | Misskey UDS へそのまま転送 | Misskey UDS へそのまま転送（`url` も検証しない） |
-| `redirect` | 同上 | **404**（上流へ渡さない） | `url=` が許可プレフィックスに一致すれば**元 URL へ 302**、それ以外は **404**（上流へ渡さない） |
+| `proxy`（既定） | `INTERNAL_BASE_URL` + 自身の path?query へ 302（検証あり。不正なら 404） | Misskey UDS へそのまま転送 | `url=` が許可プレフィックスと URL 規則に一致すれば Misskey UDS へ転送、それ以外は **404**（上流へ渡さない）。許可リストが空なら全拒否 |
+| `redirect` | 同上 | **404**（上流へ渡さない） | `url=` が許可プレフィックスと URL 規則に一致すれば**元 URL へ 302**、それ以外は **404**（上流へ渡さない）。許可リストが空なら全拒否 |
 
 `MEDIA_MODE` の未知値・空文字は起動時エラー。`redirect` モードでは
 `INTERNAL_BASE_URL` も起動時に検証する（http/https の origin のみ。userinfo・
@@ -246,7 +246,7 @@ query・fragment・パスは不可。空白・制御文字・`\`・非 ASCII も
 ポートは 1–65535 のみで、`:0` は拒否する（TLS を待ち受ける先が無い）。
 ホストに空ラベルがある綴り（`https://.h`、`https://h..`。`url` クレートは受理し、それ自身が正規形だが、解決できる名前ではない）も拒否する（末尾に 1 個だけの `.` の `https://h.` は通す）。内部 Referer の 302 がこの値に依存するので、
 typo を実行時の 404 ではなく起動失敗にするため。`MEDIA_ALLOWED_PREFIXES` は
-`proxy` モードでは検証せず無視する（設定されていれば `warn` ログ）。
+両モードで使い、不正なエントリは起動時エラーになる（`proxy` モードでは `/proxy/*?url=` を転送してよい宛先の opt-in リスト）。空・未設定なら両モードとも内部 Referer 以外の `/proxy/*` はすべて拒否する。
 
 拒否はすべて body を drain してから返す 404（`src/reject.rs`）。理由は debug
 ログに規則名だけ出し、呼び出し側が渡した `url` の値は出さない。ログは
@@ -335,17 +335,27 @@ overlong 表現は `.` に正規化する実装と拒否する実装がある）
 `proxy` モードでも 404 になる。転送側（`forward`）の経路は一切触らない
 （連合互換のため。パスもクエリも正規化しない。`tests/router.rs` の R12 で固定）。
 
-### `MEDIA_MODE=redirect` の `/proxy/*?url=`
+### `/proxy/*?url=` の検証（両モード）
+
+`proxy` モードでは、内部 Referer でない `/proxy/*` を Misskey へ転送してよいか
+を、`redirect` モードと同じ規則（下記 U0–U8 と許可プレフィックス）で判定する。
+通れば元の path?query をそのまま Misskey へ転送し（Misskey が取得・加工する）、
+通らなければ手元で 404（`Cache-Control: no-store`）にして上流へ渡さない。
+`redirect` モードでは通った場合に転送せず元 URL へ 302 する。どちらのモードでも
+許可リストが空なら `/proxy/*` はすべて拒否される。これにより既定の `proxy` モードが
+未検証の中継になり、Misskey 側の条件付き SSRF ガードに依存する状態を避ける。
 
 `/proxy/*` の path 部分は解釈しない。Misskey が外へ出す URL は常に
 `${mediaProxy}/${mode ?? 'image'}.webp?url=…` の形で、`url` の無い
 `/proxy/<host>/<path>` 形式（`'https://' + request.params.url`）はハンドラ側の
 互換分岐にすぎないので、非対応（404）にしている。
 
-このプロセスは `url` を**取得しない**。宛先へ**クライアント**を向けるだけなので、
-問題になるのは SSRF ではなく、(i) オープンリダイレクト、(ii) パーサ差異
+`redirect` モードではこのプロセスは `url` を**取得しない**。宛先へ**クライアント**を
+向けるだけなので、問題になるのは SSRF ではなく、(i) オープンリダイレクト、(ii) パーサ差異
 （このプロセスと、Location を辿る側とで同じ文字列のホストの読みが割れること）、
 (iii) クライアント側の内部アドレス（`169.254.169.254` など）への誘導である。
+`proxy` モードでも同じ規則で、IP リテラル（私有・ループバック・リンクローカルを含む）、
+非 `https`、userinfo、許可外ホスト・ポート、パーサ差異を生む形を手前で拒否する。
 許可リストの**完全一致**で (i) と (iii) は構造的に塞がり、残る (ii) を次の規則で
 潰す。Location は生の `url` 文字列ではなく、**パース後に正規化して再シリアライズ
 した値**（差が出るのはホストの大小文字・既定ポートの除去・先頭ゼロ・クエリの
@@ -362,7 +372,7 @@ overlong 表現は `.` に正規化する実装と拒否する実装がある）
 | E3 | userinfo / query / fragment は不可。ポートは 1–65535 で、`:0`（`:00` なども）は拒否する（TLS を待ち受ける先が無く、クライアントが辿れない `Location` にしかならない） |
 | E4 | path は書かれたままの形で `path_is_safe` を通り、`url` に書き換えられない形であること。末尾 `/` を補う（`/bucket` → `/bucket/`）。省略はホスト全体 |
 | E5 | 空要素は無視（末尾カンマ可）、重複は畳む。1つも無ければ `/proxy` は全拒否 |
-| E6 | `proxy` モードでは無視 |
+| E6 | 両モードで同じように使い、不正なエントリは起動エラー |
 
 1つでも不正なら起動エラーで、エントリを名指しする。照合は host 文字列の完全一致・
 ポート一致（省略は 443）・パスの**セグメント境界**での前置き（`/bucket/` は

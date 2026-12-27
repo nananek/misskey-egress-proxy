@@ -69,16 +69,20 @@ citations into Misskey's own source — is in [`docs/routes.md`](docs/routes.md)
     instead of proxying bytes when the request's `Referer` looks internal
     — a bandwidth optimization, not a security boundary. It is scoped to
     those media routes only; a spoofed internal `Referer` on any other
-    path still gets a plain 404. With `MEDIA_MODE=redirect` these routes
-    stop being a relay at all: nothing on them is ever forwarded to
-    Misskey. An internal `Referer` is redirected to the internal
-    deployment as before, `/proxy/*?url=` is redirected to the original
-    URL when it falls under an allowed prefix (`MEDIA_ALLOWED_PREFIXES`)
-    and is a 404 otherwise, and `/files/*` without an internal `Referer`
-    is a 404. Every 302 and 404 that this layer answers itself carries
-    `Cache-Control: no-store`, because the answer for one URL depends on the
-    `Referer` and a shared cache in front must not keep it. See
-    [`docs/routes.md`](docs/routes.md) for the rules.
+    path still gets a plain 404. In the default `MEDIA_MODE=proxy`,
+    `/files/*` is relayed to Misskey, but `/proxy/*?url=` is validated
+    against `MEDIA_ALLOWED_PREFIXES` and the URL-schema rules and relayed
+    only when allowed; otherwise it is a 404 that never reaches Misskey. An
+    empty allowlist (the default) refuses every external `/proxy/*` request.
+    With `MEDIA_MODE=redirect` these routes stop being a relay at all:
+    nothing on them is ever forwarded to Misskey. An internal `Referer` is
+    redirected to the internal deployment as before, `/proxy/*?url=` is
+    redirected to the original URL when it falls under an allowed prefix
+    (`MEDIA_ALLOWED_PREFIXES`) and is a 404 otherwise, and `/files/*` without
+    an internal `Referer` is a 404. Every 302 and 404 that this layer answers
+    itself carries `Cache-Control: no-store`, because the answer for one URL
+    depends on the `Referer` and a shared cache in front must not keep it.
+    See [`docs/routes.md`](docs/routes.md) for the rules.
 - **No TLS in this process.** Put a TLS terminator (Caddy, Cloudflare
   Tunnel, ...) in front of it; this binary only ever speaks plain HTTP.
   It can accept that terminator's requests over a Unix socket rather than
@@ -101,8 +105,8 @@ All via environment variables (see `src/config.rs`):
 | `MISSKEY_SOCKET` | `/run/misskey/misskey.sock` | Misskey's UDS |
 | `INTERNAL_BASE_URL` | `https://misskey.your-tailnet.ts.net` | Redirect target for internal media callers. With `MEDIA_MODE=redirect` it is checked at startup: an `http(s)` origin only, no userinfo, query, fragment or path, and plain ASCII (write an IDN host as punycode). It is judged as written, and it must be in its normal form: `https://h/..`, `https://h:443`, `https://H`, `https://h:000443` and a host with an empty label (`https://.h`, `https://h..`) are refused |
 | `INTERNAL_REFERER_SUFFIX` | `.your-tailnet.ts.net` | Hostname suffix that marks a `Referer` as internal. Required in both modes, and never empty or only dots: an empty suffix would make every `Referer` internal, and `.` every host written with a trailing dot, so the proxy refuses to start. Trimmed and lowercased when read, then only ASCII letters, digits, `-` and `.` are accepted (write an IDN in punycode) with no empty label (one `.` at each end is fine). With a leading dot it matches any host that ends with it; without one it matches that host and its subdomains, not `notyour-tailnet.ts.net` |
-| `MEDIA_MODE` | `proxy` (default), `redirect` | `proxy` relays `/files/*` and `/proxy/*` to Misskey (an internal `Referer` still gets the redirect). `redirect` never forwards them: see [Media mode](#media-mode). An unknown or empty value stops the proxy at startup |
-| `MEDIA_ALLOWED_PREFIXES` | `https://misskey.example.com/files/,https://r2.example.net/` | `redirect` mode only (ignored in `proxy` mode, with a `warn` log if `RUST_LOG` lets it through): comma-separated `https://host[:port][/path-prefix]` entries that a `/proxy/*?url=` request may be redirected to. Empty means every such request is a 404. An invalid entry stops the proxy at startup |
+| `MEDIA_MODE` | `proxy` (default), `redirect` | `proxy` relays `/files/*` to Misskey and forwards `/proxy/*?url=` only when the URL is under `MEDIA_ALLOWED_PREFIXES` (validated first; refused locally otherwise; an internal `Referer` still gets the redirect). `redirect` never forwards either: `/proxy/*?url=` is redirected to an allowed original URL and `/files/*` is refused. See [Media mode](#media-mode). An unknown or empty value stops the proxy at startup |
+| `MEDIA_ALLOWED_PREFIXES` | `https://misskey.example.com/files/,https://r2.example.net/` | Comma-separated `https://host[:port][/path-prefix]` entries that opt a `/proxy/*?url=` request in to being forwarded to Misskey in `proxy` mode or redirected to in `redirect` mode. Empty (the default) means every external `/proxy/*` request is a 404. An invalid entry stops the proxy at startup in either mode |
 | `STATIC_DIR` | `/usr/local/share/misskey-egress-proxy` (default) | Directory containing optional `index.html`, `misskey.svg` and `icon.webp` overrides for the public landing page |
 
 The image includes a default page at `/`. To replace it without rebuilding,
@@ -129,6 +133,16 @@ own instance icon (192–512 px, raster: Misskey fetches it through its
 See `docker-compose.yml` for a production reference layout.
 
 ### Media mode
+
+`MEDIA_MODE=proxy` (the default) relays `/files/*` to Misskey and forwards
+`/proxy/*?url=<URL>` only when `<URL>` is a plain `https://host[:port]/path`
+under one of `MEDIA_ALLOWED_PREFIXES` and passes the same validation as in
+`redirect` mode (no IP literals, no userinfo or parser-differential shapes,
+path and port must match the allowed prefix). Any other `/proxy/*` request is
+a `404` answered locally with `Cache-Control: no-store` and never reaches
+Misskey; with `MEDIA_ALLOWED_PREFIXES` unset every external `/proxy/*` request
+is refused. An internal `Referer` still gets the internal redirect in both
+modes (including the operator's own UI calling `/proxy` over the tailnet).
 
 `MEDIA_MODE=redirect` is for a deployment where something in front of this
 proxy answers `/files/*`, and media that is hosted elsewhere (object storage,
@@ -179,8 +193,9 @@ MEDIA_ALLOWED_PREFIXES=https://misskey.example.com/files/,https://r2.example.net
 
 One behaviour change applies to `proxy` mode as well: an internal-`Referer`
 redirect is now only sent for a clean path, so a `/files/../x` with an
-internal `Referer` is a `404` rather than a `302`. Relaying to Misskey is
-untouched.
+internal `Referer` is a `404` rather than a `302`. Relaying `/files/*` to
+Misskey is untouched; `/proxy/*` is validated against
+`MEDIA_ALLOWED_PREFIXES` as described above.
 
 ### Companion project: misskey-files-proxy
 
@@ -222,12 +237,16 @@ whatever values you put in `MEDIA_ALLOWED_PREFIXES`.
   unreachable through this proxy; anything that reaches Misskey outside it
   (the internal Caddy leg) still wants the terminator's own
   replace-don't-append setting.
-- **Keep `allowedPrivateNetworks` unset in Misskey.** `/proxy/*` is
-  public by design (federation needs remote media), and Misskey's own
-  SSRF guard is what keeps it from fetching private addresses. With
-  `MEDIA_MODE=redirect` it is no longer a public media proxy: it never
-  reaches Misskey and never fetches anything itself, it only redirects to
-  the prefixes you allow.
+- **Keep `allowedPrivateNetworks` unset in Misskey.** `/proxy/*` is no
+  longer a public unvalidated relay: in both modes a `/proxy/*?url=`
+  request without an internal `Referer` must name a URL under
+  `MEDIA_ALLOWED_PREFIXES`, validated as a plain `https://` domain URL with
+  no IP literals, userinfo or parser-differential shapes, and an empty
+  allowlist refuses every such request locally. Misskey's own SSRF guard is
+  still the second line of defence when `proxy` mode forwards an allowed URL
+  to it, so keep it enabled too. With `MEDIA_MODE=redirect` `/proxy/*` is
+  not even a media proxy: it never reaches Misskey and never fetches
+  anything itself, it only redirects to the prefixes you allow.
 
 ## Image
 
