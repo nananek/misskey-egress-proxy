@@ -627,6 +627,16 @@ fn a_bad_media_setting_stops_the_proxy_at_startup_and_names_it() {
             vec![("INTERNAL_REFERER_SUFFIX", ".internal..example.ts.net")],
             vec!["INTERNAL_REFERER_SUFFIX", "empty label"],
         ),
+        // `MEDIA_ALLOWED_PREFIXES` is the opt-in for `/proxy` in both modes,
+        // so an invalid entry stops a `proxy`-mode process too.
+        (
+            vec![("MEDIA_ALLOWED_PREFIXES", "http://not-even-valid")],
+            vec!["MEDIA_ALLOWED_PREFIXES", "http://not-even-valid"],
+        ),
+        (
+            vec![("MEDIA_ALLOWED_PREFIXES", "https://127.0.0.1/")],
+            vec!["MEDIA_ALLOWED_PREFIXES", "https://127.0.0.1/"],
+        ),
     ] {
         let misskey = unique_path("misskey");
         let listen = unique_path("egress");
@@ -674,26 +684,33 @@ fn a_bad_media_setting_stops_the_proxy_at_startup_and_names_it() {
     }
 }
 
-/// In `proxy` mode `MEDIA_ALLOWED_PREFIXES` is ignored, not validated: a value
-/// that would stop a redirect-mode process does not stop this one, and media
-/// is relayed as before.
+/// The default `proxy` mode with no `MEDIA_ALLOWED_PREFIXES` relays
+/// `/files/*` to Misskey but refuses `/proxy/*` locally, never dialling the
+/// upstream for it.
 #[test]
-fn proxy_mode_ignores_the_allowed_prefixes() {
+fn proxy_mode_without_an_allowlist_refuses_proxy_requests_over_http() {
     let misskey = unique_path("misskey");
     let listen = unique_path("egress");
     let upstream = spawn_counting_mock_misskey(&misskey);
-    let mut proxy = spawn_proxy_with(
-        &listen,
-        &misskey,
-        &[("MEDIA_ALLOWED_PREFIXES", "http://not-even-valid")],
-    );
+    let mut proxy = spawn_proxy(&listen, &misskey);
     wait_until_connectable(&listen);
 
-    let response = request(
-        &listen,
+    for target in [
         "/proxy/x?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png",
-        "",
-    );
+        "/proxy/x?url=http%3A%2F%2F127.0.0.1%3A8080%2F",
+        "/proxy/s3.example.com/bucket/a.png",
+    ] {
+        let response = request(&listen, target, "");
+        assert!(
+            status_line(&response).starts_with("HTTP/1.1 404"),
+            "{target}: {response}"
+        );
+        assert_eq!(header(&response, "location"), None, "{target}");
+        assert_eq!(header(&response, "cache-control"), Some("no-store"));
+    }
+    assert_eq!(upstream.load(Ordering::SeqCst), 0);
+
+    let response = request(&listen, "/files/x", "");
     assert!(
         status_line(&response).starts_with("HTTP/1.1 200"),
         "{response}"
@@ -703,59 +720,48 @@ fn proxy_mode_ignores_the_allowed_prefixes() {
     cleanup(&mut proxy, &listen, &misskey);
 }
 
-/// Runs the proxy with `RUST_LOG=warn` until it listens, stops it, and returns
-/// everything it wrote to stdout and stderr (`tracing_subscriber::fmt` logs to
-/// stdout).
-fn startup_log_at_warn(extra_env: &[(&str, &str)]) -> String {
+/// With an explicit allowlist `proxy` mode forwards an allowed `/proxy URL`
+/// to Misskey unchanged and still refuses disallowed, private or malformed
+/// ones locally.
+#[test]
+fn proxy_mode_with_an_allowlist_forwards_only_allowed_proxy_urls() {
     let misskey = unique_path("misskey");
     let listen = unique_path("egress");
-    spawn_mock_misskey(&misskey);
-    let mut env = vec![("RUST_LOG", "warn")];
-    env.extend_from_slice(extra_env);
-    let mut proxy = proxy_command(&listen, &misskey, &env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn misskey-egress-proxy");
+    let upstream = spawn_counting_mock_misskey(&misskey);
+    let mut proxy = spawn_proxy_with(
+        &listen,
+        &misskey,
+        &[("MEDIA_ALLOWED_PREFIXES", "https://s3.example.com/bucket/")],
+    );
     wait_until_connectable(&listen);
-    let _ = proxy.kill();
-    let _ = proxy.wait();
 
-    let mut log = String::new();
-    let _ = proxy
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .read_to_string(&mut log);
-    let _ = proxy
-        .stderr
-        .take()
-        .expect("piped stderr")
-        .read_to_string(&mut log);
-    let _ = std::fs::remove_file(&listen);
-    let _ = std::fs::remove_file(&misskey);
-    log
-}
-
-/// The README and `docs/routes.md` promise a `warn` when `MEDIA_ALLOWED_PREFIXES`
-/// is set in `proxy` mode, where it does nothing. It appears then, and not when
-/// the variable is unset, blank, or actually in use.
-#[test]
-fn proxy_mode_warns_only_when_the_allowed_prefixes_are_set_to_something() {
-    const WARNING: &str = "MEDIA_ALLOWED_PREFIXES is ignored";
-    let set = ("MEDIA_ALLOWED_PREFIXES", "https://s3.example.com/bucket/");
-
-    let log = startup_log_at_warn(&[set]);
-    assert!(log.contains(WARNING), "no warning in {log:?}");
-
-    for (case, env) in [
-        ("unset", vec![]),
-        ("blank", vec![("MEDIA_ALLOWED_PREFIXES", " ")]),
-        ("redirect mode", vec![("MEDIA_MODE", "redirect"), set]),
+    for target in [
+        "/proxy/x?url=https%3A%2F%2Fevil.example%2Fa.png",
+        "/proxy/x?url=https%3A%2F%2Fs3.example.com%2Fother%2Fa.png",
+        "/proxy/x?url=https%3A%2F%2Fs3.example.com%3A22%2Fbucket%2Fa.png",
+        "/proxy/x?url=http%3A%2F%2F127.0.0.1%3A8080%2F",
+        "/proxy/x?url=https%3A%2F%2F169.254.169.254%2F",
+        "/proxy/x?url=https%3A%2F%2F%5B%3A%3A1%5D%2F",
     ] {
-        let log = startup_log_at_warn(&env);
-        assert!(!log.contains(WARNING), "{case}: {log:?}");
+        let response = request(&listen, target, "");
+        assert!(
+            status_line(&response).starts_with("HTTP/1.1 404"),
+            "{target}: {response}"
+        );
+        assert_eq!(header(&response, "location"), None, "{target}");
+        assert_eq!(header(&response, "cache-control"), Some("no-store"));
     }
+    assert_eq!(upstream.load(Ordering::SeqCst), 0);
+
+    let accepted = "/proxy/x?url=https%3A%2F%2Fs3.example.com%2Fbucket%2Fa.png&static=1";
+    let response = request(&listen, accepted, "");
+    assert!(
+        status_line(&response).starts_with("HTTP/1.1 200"),
+        "{response}"
+    );
+    assert_eq!(upstream.load(Ordering::SeqCst), 1);
+
+    cleanup(&mut proxy, &listen, &misskey);
 }
 
 /// `INTERNAL_REFERER_SUFFIX` is trimmed and lowercased when it is read: the

@@ -7,9 +7,10 @@
 //!
 //! - [`internal_location`]: a request that carries an internal `Referer` is
 //!   redirected to `INTERNAL_BASE_URL` plus its own path and query.
-//! - [`original_location`]: in `redirect` mode a `/proxy/*?url=` request is
-//!   redirected to the URL in its `url` parameter, provided that URL falls
-//!   under an allowed prefix (`MEDIA_ALLOWED_PREFIXES`).
+//! - [`original_location`]: a `/proxy/*?url=` request is validated against
+//!   the URL in its `url` parameter and allowed only if that URL falls under
+//!   an allowed prefix (`MEDIA_ALLOWED_PREFIXES`). `redirect` mode sends the
+//!   client there; `proxy` mode forwards to Misskey only when this passes.
 //!
 //! This process never fetches the `url` it is given; it only points the
 //! *client* at it. What can go wrong is therefore not SSRF but an open
@@ -384,8 +385,9 @@ fn parse_prefix_entry(entry: &str) -> Result<AllowedPrefix, String> {
 // Redirect to the original URL
 // ---------------------------------------------------------------------------
 
-/// Where a `/proxy/*?url=` request is sent in `redirect` mode: the `url`
-/// parameter, normalised, if and only if it falls under an allowed prefix.
+/// Where a `/proxy/*?url=` request is sent in `redirect` mode (and whether
+/// `proxy` mode may forward it to Misskey): the `url` parameter, normalised,
+/// if and only if it falls under an allowed prefix.
 ///
 /// `path_and_query` is what the request line carried. Its path is not read
 /// (Misskey's `/proxy/<host>/<path>` form is not supported); the query must

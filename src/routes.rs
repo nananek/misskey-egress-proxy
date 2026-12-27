@@ -28,8 +28,9 @@ pub fn build(proxy_state: ProxyState, config: Arc<Config>) -> Router {
 
     // `/files/*` and `/proxy/*`: media. `redirect_media` sends an internal
     // Referer to the internal host and then, by `MEDIA_MODE`, either lets the
-    // request through to `forward` (`proxy`) or answers it locally without
-    // ever calling `forward` (`redirect`); the four routes stay `get(forward)`
+    // request through to `forward` (`proxy`, after validating `/proxy/*?url=`
+    // against the allowed prefixes) or answers it locally without ever
+    // calling `forward` (`redirect`); the four routes stay `get(forward)`
     // either way. `route_layer`, not `layer`: the middleware is scoped to
     // these four routes and must not run on the 404 fallback, or a spoofed
     // internal Referer would turn every unknown path into a 302 to the
